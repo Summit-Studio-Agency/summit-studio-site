@@ -6,9 +6,8 @@ import { NextResponse } from 'next/server';
  * Ported from martinez-landscaping's /api/health. `ok: true` always — this
  * route responding at all means the app is serving requests.
  * `emailDeliveryConfigured: false` means the app is up but every contact
- * submission is silently falling back to log-only mode (see
- * src/app/api/contact/route.ts) instead of actually reaching an inbox —
- * the exact "silent failure" this endpoint exists to make non-silent.
+ * submission is being refused with a "not sent" error (see
+ * src/app/api/contact/route.ts) — this endpoint exists so that is noticed.
  * Wire an external uptime monitor to poll this and alert on
  * `emailDeliveryConfigured === false` in production.
  *

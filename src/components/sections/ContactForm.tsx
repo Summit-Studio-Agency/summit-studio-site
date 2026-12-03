@@ -42,9 +42,9 @@ export function ContactForm() {
   const [status, setStatus] = useState<Status>('idle');
   const [error, setError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
-  // Captured once, at mount — the server compares this to submit time to
-  // reject bot-speed submissions.
-  const [renderedAt] = useState(() => Date.now());
+  // Captured once, at mount. Only the elapsed time is sent (to reject
+  // bot-speed submissions), so the visitor's clock setting doesn't matter.
+  const [mountedAt] = useState(() => performance.now());
   const [messageLength, setMessageLength] = useState(0);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
@@ -53,12 +53,6 @@ export function ContactForm() {
 
     const form = e.currentTarget;
     const data = Object.fromEntries(new FormData(form).entries());
-
-    // Honeypot — bots fill hidden fields; humans don't.
-    if (data.company) {
-      setStatus('success');
-      return;
-    }
 
     const name = typeof data.name === 'string' ? data.name.trim() : '';
     const email = typeof data.email === 'string' ? data.email.trim() : '';
@@ -88,8 +82,8 @@ export function ContactForm() {
           website: typeof data.website === 'string' ? data.website : '',
           packageInterest: typeof data.packageInterest === 'string' ? data.packageInterest : '',
           message: typeof data.message === 'string' ? data.message : '',
-          company: typeof data.company === 'string' ? data.company : '',
-          formRenderedAt: renderedAt,
+          hp_check: typeof data.hp_check === 'string' ? data.hp_check : '',
+          formElapsedMs: String(Math.round(performance.now() - mountedAt)),
         }),
       });
       const result = await res.json().catch(() => null);
@@ -136,10 +130,9 @@ export function ContactForm() {
       <form onSubmit={handleSubmit} noValidate className="space-y-5">
         {/* Honeypot */}
         <div className="hidden" aria-hidden="true">
-          <label htmlFor="company">Company</label>
-          <input id="company" name="company" type="text" tabIndex={-1} autoComplete="off" />
+          <label htmlFor="hp_check">Leave this field empty</label>
+          <input id="hp_check" name="hp_check" type="text" tabIndex={-1} autoComplete="off" data-1p-ignore data-lpignore="true" />
         </div>
-        <input type="hidden" name="formRenderedAt" value={renderedAt} />
 
         <fieldset className="m-0 space-y-5 border-0 p-0">
           <legend className="mb-1 block w-full p-0 text-xs font-semibold uppercase tracking-wider text-muted">

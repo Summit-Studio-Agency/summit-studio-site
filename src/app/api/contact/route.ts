@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { getClientIp, hashIp } from '@/lib/ip-hash';
 import { checkRateLimit } from '@/lib/rate-limit';
+import { SITE } from '@/data/site';
 
 /**
  * POST /api/contact
@@ -22,8 +23,12 @@ import { checkRateLimit } from '@/lib/rate-limit';
  *
  * Configure delivery with these env vars (see .env.example):
  *   RESEND_API_KEY, CONTACT_TO_EMAIL, CONTACT_FROM_EMAIL
- * If any are unset, delivery falls back to a server console log instead of
- * failing outright, so the site runs with zero configuration in local dev.
+ * If any are unset, the visitor gets an error (503): a visitor must never be
+ * told a message arrived when nobody can receive it.
+ *
+ * Spam: a filled honeypot gets a silent `ok`; a too-fast submission gets a
+ * visible "send again" error; both log why (no personal details). A keyword
+ * match is delivered, marked "[Possible spam]", because real prospects use those words ("search engine").
  */
 
 interface ContactPayload {
@@ -34,8 +39,8 @@ interface ContactPayload {
   website?: string;
   packageInterest?: string;
   message?: string;
-  company?: string; // honeypot
-  formRenderedAt?: string;
+  hp_check?: string; // honeypot — deliberately a name browser autofill won't recognise
+  formElapsedMs?: string; // time on the form, measured entirely by the visitor's browser
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -93,7 +98,7 @@ export async function POST(request: Request) {
   if (!rateLimit.allowed) {
     console.warn(`[contact] Rate limit exceeded for ipHash=${ipHash}, retry after ${rateLimit.retryAfterMs}ms.`);
     return NextResponse.json(
-      { ok: false, error: 'Too many requests. Please wait a few minutes and try again, or email us directly instead.' },
+      { ok: false, error: `Too many requests. Please wait a few minutes and try again, or email us at ${SITE.email}.` },
       { status: 429, headers: { 'Retry-After': String(Math.ceil(rateLimit.retryAfterMs / 1000)) } },
     );
   }
@@ -104,24 +109,25 @@ export async function POST(request: Request) {
   } catch {
     return NextResponse.json({ ok: false, error: 'Invalid request body.' }, { status: 400 });
   }
+  // Every field the form sends is text. Other keys are ignored, so a tab opened
+  // before a deploy (which sends a numeric timestamp) still gets through.
+  const TEXT_FIELDS = ['name', 'email', 'phone', 'businessName', 'website', 'packageInterest', 'message', 'hp_check', 'formElapsedMs'] as const;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || TEXT_FIELDS.some((k) => body[k] != null && typeof body[k] !== 'string')) {
+    return NextResponse.json({ ok: false, error: 'Invalid request body.' }, { status: 400 });
+  }
 
   // Honeypot — silently accept and drop bot submissions.
-  if (body.company) {
+  if (body.hp_check) {
+    console.warn('[contact] Blocked — honeypot field was filled.');
     return NextResponse.json({ ok: true });
   }
 
   // Time check — reject submissions faster than a human could plausibly fill the form.
-  const renderedAt = Number(body.formRenderedAt);
-  if (Number.isFinite(renderedAt) && Date.now() - renderedAt < MIN_SUBMIT_MS) {
+  // The browser measures the duration, so the visitor's clock doesn't matter.
+  const elapsedMs = body.formElapsedMs ? Number(body.formElapsedMs) : NaN;
+  if (Number.isFinite(elapsedMs) && elapsedMs < MIN_SUBMIT_MS) {
     console.warn('[contact] Blocked — submitted too soon after page load.');
-    return NextResponse.json({ ok: true });
-  }
-
-  // Keyword filter — catches SEO/marketing spam that isn't a bot.
-  const spamText = `${body.name ?? ''} ${body.email ?? ''} ${body.message ?? ''}`;
-  if (SPAM_PATTERNS.some((pattern) => pattern.test(spamText))) {
-    console.warn('[contact] Blocked — message matched spam keyword filter.');
-    return NextResponse.json({ ok: true });
+    return NextResponse.json({ ok: false, error: 'That was sent very quickly. Please wait a moment, then press send again.' }, { status: 422 });
   }
 
   const validationError = validate(body);
@@ -136,6 +142,11 @@ export async function POST(request: Request) {
   const website = body.website?.trim() || undefined;
   const packageInterest = body.packageInterest?.trim() || undefined;
 
+  // Keyword check — marks likely SEO/marketing pitches, never blocks.
+  const spamText = `${body.name ?? ''} ${body.email ?? ''} ${body.message ?? ''}`;
+  const possibleSpam = SPAM_PATTERNS.some((pattern) => pattern.test(spamText));
+  if (possibleSpam) console.warn('[contact] Flagged — message matched spam keyword list; delivering.');
+
   const apiKey = process.env.RESEND_API_KEY;
   const toEmail = process.env.CONTACT_TO_EMAIL;
   const fromEmail = process.env.CONTACT_FROM_EMAIL;
@@ -146,9 +157,11 @@ export async function POST(request: Request) {
       !toEmail && 'CONTACT_TO_EMAIL',
       !fromEmail && 'CONTACT_FROM_EMAIL',
     ].filter(Boolean);
-    console.warn(`[contact] Resend not configured (missing ${missing.join(', ')}) — logging instead of emailing.`);
-    console.info('[contact] new lead', { name, email, phone, businessName, website, packageInterest });
-    return NextResponse.json({ ok: true });
+    console.error(`[contact] Resend not configured (missing ${missing.join(', ')}) — message not sent.`);
+    return NextResponse.json(
+      { ok: false, error: `Your message was not sent. Please email us at ${SITE.email} instead.` },
+      { status: 503 },
+    );
   }
 
   const resend = new Resend(apiKey);
@@ -158,8 +171,9 @@ export async function POST(request: Request) {
       from: fromEmail,
       to: toEmail,
       replyTo: email,
-      subject: `New website inquiry — ${businessName ?? name}`,
+      subject: `${possibleSpam ? '[Possible spam] ' : ''}New website inquiry — ${businessName ?? name}`,
       text: [
+        ...(possibleSpam ? ['Note: this matched the spam keyword list. It may still be a real prospect.', ''] : []),
         `Name: ${name}`,
         `Email: ${email}`,
         `Phone: ${phone ?? '—'}`,
@@ -174,16 +188,17 @@ export async function POST(request: Request) {
     if (error) {
       console.error('[contact] Resend rejected the email:', error.message);
       return NextResponse.json(
-        { ok: false, error: 'We could not send your message right now. Please email us directly instead.' },
+        { ok: false, error: `Your message was not sent. Please email us at ${SITE.email} instead.` },
         { status: 502 },
       );
     }
 
+    console.info('[contact] Email accepted by Resend.');
     return NextResponse.json({ ok: true });
   } catch (err) {
     console.error('[contact] Failed to reach Resend:', err);
     return NextResponse.json(
-      { ok: false, error: 'We could not send your message right now. Please email us directly instead.' },
+      { ok: false, error: `Your message was not sent. Please email us at ${SITE.email} instead.` },
       { status: 502 },
     );
   }
